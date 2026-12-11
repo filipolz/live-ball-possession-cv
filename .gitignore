@@ -1,1 +1,40 @@
+# Personal notes
 plan.txt
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# ML weights and training artifacts
+*.pt
+*.onnx
+models/
+runs/
+datasets/
+datasets_*/
+
+# Generated / debug output
+debug/
+logs/
+
+# Match footage (large, often copyrighted)
+*.mp4
+*.mov
+*.mkv
+*.avi
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets (if you add API keys later)
+.env
+.env.*

@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 from ultralytics import YOLO
 
+from ball_detector import default_device
 from pitch import distance_to_pitch_edge, pitch_mask
 
 CLASS_NAMES = ["player", "goalkeeper", "referee"]
@@ -45,6 +46,7 @@ class PlayerDetector:
         imgsz=1280,
         off_pitch_tolerance=10,
         linesman_edge_ratio=0.04,
+        device=None,
     ):
         if model_path is None:
             model_path = TRAINED_MODEL if TRAINED_MODEL.exists() else FALLBACK_MODEL
@@ -56,11 +58,13 @@ class PlayerDetector:
         self.off_pitch_tolerance = off_pitch_tolerance
         # Referees closer than this fraction of frame height to the pitch edge are linesmen.
         self.linesman_edge_ratio = linesman_edge_ratio
+        self.device = device or default_device()
 
     def raw_detect(self, frame):
         classes = None if self.is_trained else [COCO_PERSON]
         result = self.model(
-            frame, conf=self.conf, imgsz=self.imgsz, classes=classes, verbose=False
+            frame, conf=self.conf, imgsz=self.imgsz, classes=classes, verbose=False,
+            device=self.device,
         )[0]
         detections = []
         for box, cls_id, conf in zip(

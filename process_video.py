@@ -7,6 +7,8 @@ python process_video.py my-video.mp4 --step 10
 python process_video.py --save-debug debug/ (also saves annotated frames)
 python process_video.py --ball --save-video debug/ball.mp4 (tracks the ball on every frame)
 python process_video.py --teams --ball --save-video debug/teams.mp4 (also sorts players into teams)
+python process_video.py --possession --show (live possession board while the video plays, q quits)
+python process_video.py --possession --save-video debug/possession.mp4 (the same, saved)
 
 yellow = player, blue = goalkeeper, pink = referee
 with --teams: box = shirt colour of their team, 1/2 = team, GK = goalkeeper,
@@ -21,6 +23,8 @@ import cv2
 
 from frame_validator import FrameValidator
 from pitch import pitch_mask
+
+WINDOW = "Ball possession"
 
 
 def format_time(seconds):
@@ -51,7 +55,8 @@ def team_style(det, team_colors):
     return team_colors[det.team], ("GK" if det.cls == "goalkeeper" else "") + str(det.team + 1)
 
 
-def annotate(frame, valid, info, ball=None, trail=(), team_colors=None):
+def annotate(frame, valid, info, ball=None, trail=(), team_colors=None, show_checks=True):
+    """show_checks: also write the validator's results and show the grass mask."""
     out = frame.copy()
     for det in info["detections"]:
         x1, y1, x2, y2 = det.box.astype(int)
@@ -63,6 +68,8 @@ def annotate(frame, valid, info, ball=None, trail=(), team_colors=None):
         cv2.putText(out, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(out, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
     draw_ball(out, ball, trail)
+    if not show_checks:
+        return out
 
     h, w = out.shape[:2]
     mask = info.get("mask")
@@ -106,8 +113,16 @@ def main():
     parser.add_argument("--save-video", metavar="PATH", help="save an annotated video of the sampled frames")
     parser.add_argument("--ball", action="store_true", help="track the ball (checks every frame)")
     parser.add_argument("--teams", action="store_true", help="sort players into teams by shirt colour")
+    parser.add_argument("--possession", action="store_true",
+                        help="count possession and draw the board (turns on --ball and --teams)")
+    parser.add_argument("--possession-frames", type=int, metavar="N",
+                        help="frames in a row a team must be closest to the ball to win possession")
+    parser.add_argument("--swap-teams", action="store_true", help="put team 2 on the left of the board")
+    parser.add_argument("--show", action="store_true", help="show the annotated video while it is processed")
     parser.add_argument("--ball-model", help="ball weights (default models/ball_detector.pt)")
     args = parser.parse_args()
+    if args.possession:
+        args.ball = args.teams = True
 
     cap = cv2.VideoCapture(args.video)
     if not cap.isOpened():
@@ -135,6 +150,15 @@ def main():
         from team_classifier import TeamClassifier
 
         teams = TeamClassifier()
+
+    possession = board = None
+    if args.possession:
+        from possession import PossessionTracker
+        from possession_board import PossessionBoard
+
+        settings = {"frames_to_win": args.possession_frames} if args.possession_frames else {}
+        possession = PossessionTracker(**settings)
+        board = PossessionBoard(team_order=(1, 0) if args.swap_teams else (0, 1))
 
     writer = None
     samples = []
@@ -170,12 +194,19 @@ def main():
                         else:
                             team_counts["referee" if det.cls == "referee" else "no team"] += 1
 
-            if args.save_debug or args.save_video:
+            # Not called on invalid frames, which pauses the count and the clock.
+            if possession is not None and valid:
+                possession.update(ball.pos, info["detections"])
+
+            if args.save_debug or args.save_video or args.show:
                 info["mask"] = validator.grass_mask(frame)
                 trail = tracker.trail if tracker is not None else ()
                 annotated = annotate(
-                    frame, valid, info, ball, trail, teams.team_colors if teams is not None else None
+                    frame, valid, info, ball, trail, teams.team_colors if teams is not None else None,
+                    show_checks=possession is None,
                 )
+                if board is not None:
+                    board.draw(annotated, possession.percentages, teams.team_colors)
                 if args.save_debug:
                     path = os.path.join(args.save_debug, f"{frame_idx:06d}_{'ok' if valid else 'no'}.jpg")
                     cv2.imwrite(path, annotated)
@@ -187,11 +218,17 @@ def main():
                             args.save_video, cv2.VideoWriter_fourcc(*"mp4v"), fps / args.step, (w, h)
                         )
                     writer.write(annotated)
+                if args.show:
+                    cv2.imshow(WINDOW, annotated)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
         frame_idx += 1
 
     cap.release()
     if writer is not None:
         writer.release()
+    if args.show:
+        cv2.destroyAllWindows()
 
     if not samples:
         raise SystemExit("No frames read from video.")
@@ -223,6 +260,12 @@ def main():
         ))
     elif teams is not None:
         print("Teams: not enough shirts seen to learn the two kits.")
+
+    if possession is not None:
+        print("Possession: " + ", ".join(
+            f"team {team + 1} {share}% ({format_time(possession.frames[team] / fps)})"
+            for team, share in enumerate(possession.percentages)
+        ))
 
 
 if __name__ == "__main__":

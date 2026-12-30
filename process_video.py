@@ -5,8 +5,10 @@ wide-angle footage and which are close-ups, replays or cuts.
 python process_video.py (checks trim-video.mp4)
 python process_video.py my-video.mp4 --step 10
 python process_video.py --save-debug debug/ (also saves annotated frames)
+python process_video.py --ball --save-video debug/ball.mp4 (tracks the ball on every frame)
 
 yellow = player, blue = goalkeeper, pink = referee
+ball: red = detected, orange = predicted (not seen this frame), red line = recent path
 """
 
 import argparse
@@ -15,6 +17,7 @@ import os
 import cv2
 
 from frame_validator import FrameValidator
+from pitch import pitch_mask
 
 
 def format_time(seconds):
@@ -23,13 +26,25 @@ def format_time(seconds):
 
 
 BOX_COLORS = {"player": (0, 255, 255), "goalkeeper": (255, 128, 0), "referee": (255, 0, 255)}
+BALL_COLORS = {"detected": (0, 0, 255), "predicted": (0, 165, 255)}
 
 
-def annotate(frame, valid, info):
+def draw_ball(out, state, trail):
+    points = [(int(x), int(y)) for x, y in trail]
+    for i in range(1, len(points)):
+        thickness = 1 + 2 * i // len(points)
+        cv2.line(out, points[i - 1], points[i], (0, 0, 255), thickness)
+    if state is not None and state.pos is not None:
+        center = (int(state.pos[0]), int(state.pos[1]))
+        cv2.circle(out, center, 9, BALL_COLORS[state.status], 2)
+
+
+def annotate(frame, valid, info, ball=None, trail=()):
     out = frame.copy()
     for det in info["detections"]:
         x1, y1, x2, y2 = det.box.astype(int)
         cv2.rectangle(out, (x1, y1), (x2, y2), BOX_COLORS[det.cls], 2)
+    draw_ball(out, ball, trail)
 
     h, w = out.shape[:2]
     mask = info.get("mask")
@@ -47,6 +62,8 @@ def annotate(frame, valid, info):
         f"players {info['num_players']}  median box {info['median_box_ratio']:.3%} "
         f"({'ok' if info['players_ok'] else 'fail'})",
     ]
+    if ball is not None:
+        lines.append(f"ball {ball.status}" + (f" {ball.conf:.2f}" if ball.status == "detected" else ""))
     for i, text in enumerate(lines):
         cv2.putText(out, text, (20, 40 + i * 35), cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
     return out
@@ -68,6 +85,9 @@ def main():
     parser.add_argument("video", nargs="?", default="trim-video.mp4")
     parser.add_argument("--step", type=int, default=5, help="check every Nth frame")
     parser.add_argument("--save-debug", metavar="DIR", help="save annotated sampled frames here")
+    parser.add_argument("--save-video", metavar="PATH", help="save an annotated video of the sampled frames")
+    parser.add_argument("--ball", action="store_true", help="track the ball (checks every frame)")
+    parser.add_argument("--ball-model", help="ball weights (default models/ball_detector.pt)")
     args = parser.parse_args()
 
     cap = cv2.VideoCapture(args.video)
@@ -79,6 +99,18 @@ def main():
         os.makedirs(args.save_debug, exist_ok=True)
 
     validator = FrameValidator()
+    tracker = camera = None
+    ball_counts = {"detected": 0, "predicted": 0, "lost": 0}
+    if args.ball:
+        from ball_detector import BallDetector
+        from ball_tracker import BallTracker
+        from camera_motion import CameraMotion
+
+        args.step = 1
+        tracker = BallTracker(BallDetector(args.ball_model))
+        camera = CameraMotion()
+
+    writer = None
     samples = []
     frame_idx = 0
 
@@ -91,13 +123,37 @@ def main():
             t = frame_idx / fps
             samples.append((t, valid))
 
-            if args.save_debug:
+            ball = None
+            if tracker is not None:
+                if valid:
+                    mask = pitch_mask(frame, validator.grass_mask(frame))
+                    motion = camera.update(frame, info["detections"], mask)
+                    ball = tracker.update(frame, info["detections"], mask, motion)
+                    ball_counts[ball.status] += 1
+                else:
+                    tracker.reset()
+                    camera.reset()
+
+            if args.save_debug or args.save_video:
                 info["mask"] = validator.grass_mask(frame)
-                path = os.path.join(args.save_debug, f"{frame_idx:06d}_{'ok' if valid else 'no'}.jpg")
-                cv2.imwrite(path, annotate(frame, valid, info))
+                trail = tracker.trail if tracker is not None else ()
+                annotated = annotate(frame, valid, info, ball, trail)
+                if args.save_debug:
+                    path = os.path.join(args.save_debug, f"{frame_idx:06d}_{'ok' if valid else 'no'}.jpg")
+                    cv2.imwrite(path, annotated)
+                if args.save_video:
+                    if writer is None:
+                        h, w = annotated.shape[:2]
+                        os.makedirs(os.path.dirname(args.save_video) or ".", exist_ok=True)
+                        writer = cv2.VideoWriter(
+                            args.save_video, cv2.VideoWriter_fourcc(*"mp4v"), fps / args.step, (w, h)
+                        )
+                    writer.write(annotated)
         frame_idx += 1
 
     cap.release()
+    if writer is not None:
+        writer.release()
 
     if not samples:
         raise SystemExit("No frames read from video.")
@@ -115,6 +171,12 @@ def main():
     total = frame_idx / fps
     print(f"\nValid footage: {format_time(valid_time)} of {format_time(total)} "
           f"({valid_time / total:.0%})")
+
+    tracked = sum(ball_counts.values())
+    if tracked:
+        print("Ball on valid frames: " + ", ".join(
+            f"{status} {count / tracked:.0%}" for status, count in ball_counts.items()
+        ))
 
 
 if __name__ == "__main__":

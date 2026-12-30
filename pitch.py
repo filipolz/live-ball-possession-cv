@@ -33,6 +33,13 @@ def pitch_mask(frame, grass=None):
     return mask
 
 
+def line_mask(frame, pitch):
+    """Bright, unsaturated pixels on the pitch: the painted lines."""
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    white = cv2.inRange(hsv, np.array([0, 0, 170]), np.array([180, 60, 255]))
+    return cv2.bitwise_and(white, pitch)
+
+
 def distance_to_pitch_edge(mask):
     """Pixel distance from each point to the nearest non-pitch pixel.
 

@@ -29,6 +29,7 @@ class Detection:
     box: np.ndarray  # x1, y1, x2, y2
     cls: str
     conf: float
+    team: int | None = None  # 0 or 1, filled in by team_classifier.py; None for referees
 
     @property
     def feet(self):

@@ -6,8 +6,11 @@ python process_video.py (checks trim-video.mp4)
 python process_video.py my-video.mp4 --step 10
 python process_video.py --save-debug debug/ (also saves annotated frames)
 python process_video.py --ball --save-video debug/ball.mp4 (tracks the ball on every frame)
+python process_video.py --teams --ball --save-video debug/teams.mp4 (also sorts players into teams)
 
 yellow = player, blue = goalkeeper, pink = referee
+with --teams: box = shirt colour of their team, 1/2 = team, GK = goalkeeper,
+              pink REF = referee, grey ? = no team (doesn't count for possession)
 ball: red = detected, orange = predicted (not seen this frame), red line = recent path
 """
 
@@ -39,11 +42,26 @@ def draw_ball(out, state, trail):
         cv2.circle(out, center, 9, BALL_COLORS[state.status], 2)
 
 
-def annotate(frame, valid, info, ball=None, trail=()):
+def team_style(det, team_colors):
+    """Box colour and label for someone the team classifier has looked at."""
+    if det.cls == "referee":
+        return BOX_COLORS["referee"], "REF"
+    if det.team is None:
+        return (160, 160, 160), "?"
+    return team_colors[det.team], ("GK" if det.cls == "goalkeeper" else "") + str(det.team + 1)
+
+
+def annotate(frame, valid, info, ball=None, trail=(), team_colors=None):
     out = frame.copy()
     for det in info["detections"]:
         x1, y1, x2, y2 = det.box.astype(int)
-        cv2.rectangle(out, (x1, y1), (x2, y2), BOX_COLORS[det.cls], 2)
+        if team_colors is None:
+            cv2.rectangle(out, (x1, y1), (x2, y2), BOX_COLORS[det.cls], 2)
+            continue
+        color, label = team_style(det, team_colors)
+        cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(out, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(out, label, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
     draw_ball(out, ball, trail)
 
     h, w = out.shape[:2]
@@ -87,6 +105,7 @@ def main():
     parser.add_argument("--save-debug", metavar="DIR", help="save annotated sampled frames here")
     parser.add_argument("--save-video", metavar="PATH", help="save an annotated video of the sampled frames")
     parser.add_argument("--ball", action="store_true", help="track the ball (checks every frame)")
+    parser.add_argument("--teams", action="store_true", help="sort players into teams by shirt colour")
     parser.add_argument("--ball-model", help="ball weights (default models/ball_detector.pt)")
     args = parser.parse_args()
 
@@ -109,6 +128,13 @@ def main():
         args.step = 1
         tracker = BallTracker(BallDetector(args.ball_model))
         camera = CameraMotion()
+
+    teams = None
+    team_counts = {"team 1": 0, "team 2": 0, "referee": 0, "no team": 0}
+    if args.teams:
+        from team_classifier import TeamClassifier
+
+        teams = TeamClassifier()
 
     writer = None
     samples = []
@@ -134,10 +160,22 @@ def main():
                     tracker.reset()
                     camera.reset()
 
+            if teams is not None and valid:
+                grass = validator.grass_mask(frame)
+                teams.update(frame, info["detections"], cv2.bitwise_and(grass, pitch_mask(frame, grass)))
+                if teams.ready:
+                    for det in info["detections"]:
+                        if det.team is not None:
+                            team_counts[f"team {det.team + 1}"] += 1
+                        else:
+                            team_counts["referee" if det.cls == "referee" else "no team"] += 1
+
             if args.save_debug or args.save_video:
                 info["mask"] = validator.grass_mask(frame)
                 trail = tracker.trail if tracker is not None else ()
-                annotated = annotate(frame, valid, info, ball, trail)
+                annotated = annotate(
+                    frame, valid, info, ball, trail, teams.team_colors if teams is not None else None
+                )
                 if args.save_debug:
                     path = os.path.join(args.save_debug, f"{frame_idx:06d}_{'ok' if valid else 'no'}.jpg")
                     cv2.imwrite(path, annotated)
@@ -177,6 +215,14 @@ def main():
         print("Ball on valid frames: " + ", ".join(
             f"{status} {count / tracked:.0%}" for status, count in ball_counts.items()
         ))
+
+    sorted_people = sum(team_counts.values())
+    if sorted_people:
+        print("People on valid frames: " + ", ".join(
+            f"{name} {count / sorted_people:.0%}" for name, count in team_counts.items()
+        ))
+    elif teams is not None:
+        print("Teams: not enough shirts seen to learn the two kits.")
 
 
 if __name__ == "__main__":
